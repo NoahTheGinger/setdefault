@@ -1,0 +1,100 @@
+#!/bin/zsh
+# setdefault: make one app the default for many file types at once on macOS.
+#
+#   setdefault <app> <extension>...
+#
+# "noext" stands for files with no extension (.gitignore, .env, Dockerfile).
+# MIT License, see LICENSE.
+
+if (( $# < 2 )); then
+  print -u2 'Usage: setdefault <app> <extension>...'
+  print -u2 'Example: setdefault "/System/Applications/TextEdit.app" txt md json noext'
+  exit 1
+fi
+
+app=$1; shift
+domain=com.apple.LaunchServices/com.apple.launchservices.secure
+
+id=$(osascript -e "id of app \"$app\"") || exit 1
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/t"
+
+# Make one sample file per type, so macOS itself can say what each one is.
+for name in "$@"; do
+  if [[ $name == noext ]]; then file=.gitignore; else file="test.${(L)name#.}"; fi
+  echo test > "$tmp/t/$file" || exit 1
+done
+samples=("$tmp"/t/*(DN))
+
+# "type" prints the type of each file. "app" prints the app that opens it.
+js='
+ObjC.import("AppKit");
+function run(args) {
+  var workspace = $.NSWorkspace.sharedWorkspace, mode = args.shift();
+  return args.map(function (path) {
+    if (mode == "type") { return workspace.typeOfFileError(path, null).js; }
+    var url = workspace.URLForApplicationToOpenURL($.NSURL.fileURLWithPath(path));
+    if (url.isNil()) { return "none\tnothing"; }
+    return $.NSBundle.bundleWithURL(url).bundleIdentifier.js + "\t" + url.lastPathComponent.js;
+  }).join("\n");
+}'
+
+osascript -l JavaScript -e "$js" type $samples > "$tmp/types" || exit 1
+
+# Write the new defaults next to the existing ones, keeping everything else.
+/usr/bin/python3 - "$id" "$tmp" $samples <<'PY' || exit 1
+import plistlib, sys
+from pathlib import Path
+
+app, tmp, files = sys.argv[1].lower(), Path(sys.argv[2]), sys.argv[3:]
+types = (tmp / "types").read_text().split()
+if len(types) != len(files) or "undefined" in types:
+    sys.exit("Could not read the file types, so nothing was changed.")
+
+store = Path.home() / "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+backup = Path.home() / "file-defaults-backup.plist"
+data = {"LSHandlers": []}
+if store.exists():
+    raw = store.read_bytes()
+    data = plistlib.loads(raw)
+    if not backup.exists():
+        backup.write_bytes(raw)
+
+def key(entry):
+    return (entry.get("LSHandlerContentType", "").lower(), entry.get("LSHandlerContentTag", "").lower())
+
+new = {}
+for path, kind in zip(files, types):
+    entry = {"LSHandlerRoleAll": app, "LSHandlerPreferredVersions": {"LSHandlerRoleAll": "-"}}
+    if kind.startswith("dyn."):  # no installed app declares this type, so go by extension
+        entry["LSHandlerContentTag"] = path.rsplit(".", 1)[1]
+        entry["LSHandlerContentTagClass"] = "public.filename-extension"
+    else:
+        entry["LSHandlerContentType"] = kind
+    new[key(entry)] = entry
+
+data["LSHandlers"] = list(new.values()) + [e for e in data.get("LSHandlers", []) if key(e) not in new]
+(tmp / "new.plist").write_bytes(plistlib.dumps(data))
+PY
+
+defaults import $domain "$tmp/new.plist" || exit 1
+
+# lsd only reads the file when it starts, and can take a few seconds to return.
+killall lsd 2>/dev/null
+for try in {1..6}; do
+  sleep 5
+  results=("${(@f)$(osascript -l JavaScript -e "$js" app $samples)}")
+  failed=0
+  for result in "${results[@]}"; do
+    [[ ${(L)result%%$'\t'*} == ${(L)id} ]] || failed=1
+  done
+  (( failed )) || break
+done
+
+for i in {1..$#samples}; do
+  label=${samples[i]:t}
+  if [[ $label == .gitignore ]]; then label='no extension'; else label=${label#test}; fi
+  print -r -- "$label opens in ${results[i]#*$'\t'}"
+done
+exit $failed
