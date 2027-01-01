@@ -24,6 +24,8 @@ It also covers two cases that macOS's own calls refuse with error `-50`:
 
 You need the Xcode Command Line Tools (`xcode-select --install`), which include Python 3.
 
+Tested on macOS 27.3.1 (Apple silicon, M5 Pro).
+
 1. Clone or download this repo into any folder you like.
 2. Open that folder in Terminal and run:
 
